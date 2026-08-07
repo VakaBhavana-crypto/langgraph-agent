@@ -1,24 +1,25 @@
-import sys
 import io
 import os
+import sys
 import traceback
-from typing import TypedDict, List, Optional
+import uuid
+from typing import Dict, Optional
 
-from langchain_core.messages import BaseMessage, HumanMessage
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 from langchain_core.tools import tool
-from langgraph.graph import StateGraph, START, END
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 # ==========================================
 # 1. LLM INITIALIZATION
 # ==========================================
-# Retrieve the key from the OS environment instead of Colab's userdata
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
 if not GOOGLE_API_KEY:
     raise EnvironmentError(
         "GOOGLE_API_KEY environment variable is not set. "
-        "Set it before running this script, e.g. `export GOOGLE_API_KEY=your_key`."
+        "Set it in your Render service's Environment settings."
     )
 
 llm_flash = ChatGoogleGenerativeAI(
@@ -30,17 +31,7 @@ llm = llm_flash
 
 
 # ==========================================
-# 2. STATE DEFINITION
-# ==========================================
-class CrewState(TypedDict):
-    messages: List[BaseMessage]
-    next_step: Optional[str]
-    code: Optional[str]
-    report: Optional[str]
-
-
-# ==========================================
-# 3. TOOLS
+# 2. TOOLS
 # ==========================================
 @tool
 def run_python_code(code: str) -> str:
@@ -77,136 +68,130 @@ def generate_test_cases(task_description: str) -> str:
     return response.content if hasattr(response, "content") else str(response)
 
 
+def _extract_text(content) -> str:
+    """Safely parse Gemini's content format (str or list-of-dict)."""
+    if isinstance(content, list):
+        return content[0].get("text", "") if isinstance(content[0], dict) else str(content[0])
+    return str(content)
+
+
 # ==========================================
-# 4. GRAPH NODES
+# 3. TASK LOGIC (replaces the developer/tester graph nodes)
 # ==========================================
-def task_input_node(state: CrewState):
-    print("\n" + "=" * 50)
-    print("--- NEW TASK INITIALIZATION ---")
-    user_task = input("Enter the coding task (or type 'exit' to quit): ").strip()
-
-    if user_task.lower() == "exit":
-        return {"next_step": "exit"}
-
-    return {
-        "messages": [HumanMessage(content=user_task)],
-        "next_step": "developer",
-    }
-
-
-def real_time_developer(state: CrewState):
-    print("\n[Developer] Writing dynamic code using LLM...")
-    # Get the latest task description
-    task = state["messages"][-1].content
+def run_developer(task: str) -> str:
     dev_prompt = (
         f"Write a clean Python script to solve this: {task}. "
         f"Only return the code, no explanation or markdown formatting."
     )
-
     response = llm_flash.invoke(dev_prompt)
-
-    # Safely parse Gemini's content format
-    content = response.content
-    if isinstance(content, list):
-        code_str = content[0].get("text", "") if isinstance(content[0], dict) else str(content[0])
-    else:
-        code_str = str(content)
-
-    print(code_str)
-    return {"code": code_str, "next_step": "tester"}
+    return _extract_text(response.content)
 
 
-def real_time_tester(state: CrewState):
-    print("\n[Tester] Generating dynamic tests and executing code...")
-    task = state["messages"][-1].content
-
-    # Generate tests
+def run_tester(task: str, code: str) -> str:
     test_cases = generate_test_cases.invoke(task)
-    content = test_cases
-    if isinstance(content, list):
-        cases_str = content[0].get("text", "") if isinstance(content[0], dict) else str(content[0])
-    else:
-        cases_str = str(content)
-
-    # Execute code
-    execution_result = run_python_code.invoke({"code": state["code"]})
-
-    # Compile report
-    report = (
+    cases_str = _extract_text(test_cases)
+    execution_result = run_python_code.invoke({"code": code})
+    return (
         f"### EXECUTION OUTPUT:\n{execution_result}\n\n"
         f"### TEST SCENARIOS EVALUATED:\n{cases_str}"
     )
-    return {"report": report, "next_step": "manager_decision"}
 
 
-def manager_decision_node(state: CrewState):
-    print("\n" + "=" * 50)
-    print("--- MANAGER DASHBOARD : TEST REPORT ---")
-    print(state.get("report", "No report available."))
-    print("=" * 50)
+# ==========================================
+# 4. IN-MEMORY TASK STORE
+# ==========================================
+# NOTE: this resets whenever the service restarts/redeploys. Swap for a real
+# database (Postgres, Redis, etc.) if you need results to survive restarts
+# or to scale beyond a single instance.
+TASKS: Dict[str, dict] = {}
 
-    user_input = input("\nCommand (store / another): ").lower().strip()
 
-    if user_input == "store":
-        return {"next_step": "archiver"}
+# ==========================================
+# 5. FASTAPI APP
+# ==========================================
+app = FastAPI(title="Developer-Tester-Manager Crew API")
+
+
+class RunTaskRequest(BaseModel):
+    task: str
+
+
+class RunTaskResponse(BaseModel):
+    task_id: str
+    code: str
+    report: str
+
+
+class DecisionRequest(BaseModel):
+    task_id: str
+    command: str  # "store" or "another"
+
+
+class DecisionResponse(BaseModel):
+    task_id: str
+    status: str
+    message: str
+
+
+@app.post("/run-task", response_model=RunTaskResponse)
+def run_task(req: RunTaskRequest):
+    """Runs the developer -> tester pipeline for a coding task and returns the report."""
+    if not req.task.strip():
+        raise HTTPException(status_code=400, detail="task must not be empty")
+
+    code = run_developer(req.task)
+    report = run_tester(req.task, code)
+
+    task_id = str(uuid.uuid4())
+    TASKS[task_id] = {
+        "task": req.task,
+        "code": code,
+        "report": report,
+        "status": "pending_decision",
+    }
+
+    return RunTaskResponse(task_id=task_id, code=code, report=report)
+
+
+@app.post("/decision", response_model=DecisionResponse)
+def decision(req: DecisionRequest):
+    """Applies the manager's decision ('store' or 'another') to a previously run task."""
+    task = TASKS.get(req.task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="task_id not found")
+
+    command = req.command.lower().strip()
+    if command == "store":
+        task["status"] = "archived"
+        return DecisionResponse(
+            task_id=req.task_id,
+            status="archived",
+            message="Task stored successfully.",
+        )
+    elif command == "another":
+        task["status"] = "discarded"
+        return DecisionResponse(
+            task_id=req.task_id,
+            status="discarded",
+            message="Ready for another task. POST to /run-task to continue.",
+        )
     else:
-        return {"next_step": "task_input"}
+        raise HTTPException(status_code=400, detail="command must be 'store' or 'another'")
 
 
-def archiver_node(state: CrewState):
-    print("\n[Archiver] Task stored successfully. Closing workflow.")
-    return {"next_step": "exit"}
+@app.get("/tasks/{task_id}")
+def get_task(task_id: str):
+    task = TASKS.get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="task_id not found")
+    return task
 
 
-# ==========================================
-# 5. GRAPH CONSTRUCTION & ROUTING
-# ==========================================
-rt_workflow = StateGraph(CrewState)
-
-rt_workflow.add_node("task_input", task_input_node)
-rt_workflow.add_node("developer", real_time_developer)
-rt_workflow.add_node("tester", real_time_tester)
-rt_workflow.add_node("manager_decision", manager_decision_node)
-rt_workflow.add_node("archiver", archiver_node)
-
-rt_workflow.add_edge(START, "task_input")
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
-def route_from_input(state):
-    if state.get("next_step") == "exit":
-        return END
-    return "developer"
-
-
-rt_workflow.add_conditional_edges("task_input", route_from_input)
-
-# Sequential flow
-rt_workflow.add_edge("developer", "tester")
-rt_workflow.add_edge("tester", "manager_decision")
-
-
-def route_from_decision(state):
-    if state.get("next_step") == "archiver":
-        return "archiver"
-    return "task_input"
-
-
-rt_workflow.add_conditional_edges("manager_decision", route_from_decision)
-rt_workflow.add_edge("archiver", END)
-
-rt_app = rt_workflow.compile()
-print("Interactive pipeline compiled and ready for live execution.")
-
-
-# ==========================================
-# 6. EXECUTION LOOP
-# ==========================================
 if __name__ == "__main__":
-    try:
-        # Start the application with an empty state
-        # The recursion limit is set high to allow for multiple loops (another task)
-        rt_app.invoke({"messages": []}, config={"recursion_limit": 50})
-    except KeyboardInterrupt:
-        print("\nStopped by user.")
-    except Exception as e:
-        print(f"\nAn error occurred: {e}")
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
